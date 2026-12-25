@@ -389,7 +389,7 @@ static int apply_crop(struct cdn_hw_scaler *hw, const struct v4l2_rect *want)
 		if (!xioctl(hw->fd, VIDIOC_S_SELECTION, &sel)) {
 			hw->last_crop = sel.r;
 			hw->live_crop_seen = true;
-			return 0;
+			return rect_eq(&sel.r, want) ? 0 : -ERANGE;
 		}
 		if (errno != EBUSY)
 			return -errno;
@@ -398,8 +398,11 @@ static int apply_crop(struct cdn_hw_scaler *hw, const struct v4l2_rect *want)
 	stream_both(hw, false);
 	sel.r = *want;
 	int err = xioctl(hw->fd, VIDIOC_S_SELECTION, &sel) ? -errno : 0;
-	if (!err)
+	if (!err) {
 		hw->last_crop = sel.r;
+		if (!rect_eq(&sel.r, want))
+			err = -ERANGE;
+	}
 	int on_err = stream_both(hw, true);
 	if (on_err)
 		return on_err;
@@ -496,6 +499,7 @@ static int dqbuf_mmap(struct cdn_hw_scaler *hw, uint32_t type, uint32_t *idx)
 
 		if (rem <= 0)
 			return -ETIMEDOUT;
+		p.revents = 0;
 		r = poll(&p, 1, (int)rem);
 		if (r == 0)
 			return -ETIMEDOUT;
@@ -504,6 +508,8 @@ static int dqbuf_mmap(struct cdn_hw_scaler *hw, uint32_t type, uint32_t *idx)
 				continue;
 			return -errno;
 		}
+		if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+			return -EIO;
 	}
 }
 

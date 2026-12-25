@@ -61,12 +61,15 @@ static bool bad_fmt_resp;
 static bool dqbuf_error_flag;
 static int poll_eintr_once;
 static int poll_timeout;
+static short poll_revents;
+static uint32_t align_crop;
 static uint32_t bpl_padding;
 static int stat_s_selection;
 static int stat_streamon;
 static int stat_streamoff;
 static int stat_qbuf;
 static int stat_open;
+static int stat_poll;
 
 static void mock_reset(void)
 {
@@ -86,12 +89,15 @@ static void mock_reset(void)
 	dqbuf_error_flag = false;
 	poll_eintr_once = 0;
 	poll_timeout = 0;
+	poll_revents = 0;
+	align_crop = 0;
 	bpl_padding = 0;
 	stat_s_selection = 0;
 	stat_streamon = 0;
 	stat_streamoff = 0;
 	stat_qbuf = 0;
 	stat_open = 0;
+	stat_poll = 0;
 }
 
 static struct mock_dev *fd_dev(int fd)
@@ -282,6 +288,10 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 			errno = EINVAL;
 			return -1;
 		}
+		if (align_crop > 1) {
+			s->r.left = (s->r.left / (int32_t)align_crop) * (int32_t)align_crop;
+			s->r.width = (s->r.width / align_crop) * align_crop;
+		}
 		d->crop = s->r;
 		return 0;
 	}
@@ -339,7 +349,7 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 	case VIDIOC_DQBUF: {
 		struct v4l2_buffer *b = arg;
 
-		if (poll_timeout > 0) {
+		if (poll_timeout > 0 || poll_revents != 0) {
 			errno = EAGAIN;
 			return -1;
 		}
@@ -405,11 +415,18 @@ static int mock_munmap(void *addr, size_t len)
 
 static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-	(void)fds;
 	(void)nfds;
 	(void)timeout;
+	stat_poll++;
+	if (fds && nfds > 0)
+		fds[0].revents = 0;
 	if (poll_timeout > 0)
 		return 0;
+	if (poll_revents != 0) {
+		if (fds && nfds > 0)
+			fds[0].revents = poll_revents;
+		return 1;
+	}
 	if (poll_eintr_once == 0) {
 		errno = EINTR;
 		poll_eintr_once = -1;
@@ -692,11 +709,90 @@ static void test_smooth_pan_zoom_and_drift_limit(void)
 	CHECK(live_fds == 0 && live_maps == 0);
 }
 
+static void test_driver_adjusted_crop_returns_erange(void)
+{
+	const uint32_t w = 640, h = 480;
+	const size_t bytes = (size_t)w * h * 3 / 2;
+	uint8_t *in = calloc(1, bytes), *out = calloc(1, bytes);
+
+	fill_pattern(in, w, h);
+
+	/* Live path: driver rounds left from 82 to 80; must return -ERANGE, keep hw active. */
+	mock_reset();
+	align_crop = 16;
+	struct cdn_hw_scaler *hw = cdn_hw_scaler_open(w, h, 709, 0);
+
+	CHECK(hw != NULL);
+	int q0 = stat_qbuf, s0 = stat_s_selection;
+
+	CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 82, 60, 320, 240 }) == -ERANGE);
+	CHECK(cdn_hw_scaler_active(hw));
+	CHECK(stat_qbuf == q0);
+	CHECK(stat_s_selection == s0 + 1);
+	/* Hardware already holds adjusted crop (80, 60, 320, 240): cache hit, 0 extra S_SELECTION. */
+	CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 80, 60, 320, 240 }) == 0);
+	CHECK(stat_s_selection == s0 + 1);
+	CHECK(out[0] == in[60 * w + 80]);
+	/* Another aligned crop succeeds normally on hardware. */
+	CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 64, 48, 320, 240 }) == 0);
+	CHECK(out[0] == in[48 * w + 64]);
+	cdn_hw_scaler_close(hw);
+	CHECK(live_fds == 0 && live_maps == 0);
+
+	/* Stream-toggle (EBUSY) path: adjusted rect restarts streams and returns -ERANGE. */
+	mock_reset();
+	reject_live_selection = true;
+	align_crop = 16;
+	hw = cdn_hw_scaler_open(w, h, 709, 0);
+	CHECK(hw != NULL);
+	int off0 = stat_streamoff, on0 = stat_streamon;
+	q0 = stat_qbuf;
+
+	CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 82, 60, 320, 240 }) == -ERANGE);
+	CHECK(cdn_hw_scaler_active(hw));
+	CHECK(stat_streamoff == off0 + 2);
+	CHECK(stat_streamon == on0 + 2);
+	CHECK(stat_qbuf == q0);
+	/* Aligned crop succeeds after stream-toggle -ERANGE. */
+	CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 64, 48, 320, 240 }) == 0);
+	CHECK(out[0] == in[48 * w + 64]);
+	cdn_hw_scaler_close(hw);
+	CHECK(live_fds == 0 && live_maps == 0);
+
+	free(in);
+	free(out);
+}
+
+static void test_poll_error_fails_immediately(void)
+{
+	static const short errs[] = { POLLERR, POLLHUP, POLLNVAL };
+	const uint32_t w = 640, h = 480;
+	const size_t bytes = (size_t)w * h * 3 / 2;
+	uint8_t *in = calloc(1, bytes), *out = calloc(1, bytes);
+
+	for (size_t i = 0; i < sizeof(errs) / sizeof(errs[0]); i++) {
+		mock_reset();
+		struct cdn_hw_scaler *hw = cdn_hw_scaler_open(w, h, 709, 0);
+
+		CHECK(hw != NULL);
+		poll_revents = errs[i];
+		CHECK(cdn_hw_scaler_crop_scale(hw, in, out, &(struct cdn_window){ 80, 60, 320, 240 }) == -EIO);
+		CHECK(stat_poll == 1);
+		CHECK(!cdn_hw_scaler_active(hw));
+		CHECK(live_fds == 0 && live_maps == 0);
+		cdn_hw_scaler_close(hw);
+	}
+	free(in);
+	free(out);
+}
+
 int main(void)
 {
 	test_live_crop_and_cache();
 	test_ebusy_stream_toggle_fallback();
 	test_disable_and_error_cleanup();
+	test_driver_adjusted_crop_returns_erange();
+	test_poll_error_fails_immediately();
 	test_smooth_pan_zoom_and_drift_limit();
 	if (fails)
 		fprintf(stderr, "%d failures\n", fails);
